@@ -533,7 +533,8 @@ static async Task ExecuteDeploymentPipelineAsync(HttpClient httpClient, ProjectC
 				status($"[grey]Preparing {deltaFiles.Count} changed files for upload...[/]");
 
 				// The site keeps running during the (slow) upload; services are stopped only right before the server extracts the files.
-				await UploadDeltaZipAsync(httpClient, project, deltaFiles, compareResult?.SyncManifestId, version, uploadChunkSizeBytes, status, (percent, text) =>
+				var deltaFingerprint = ComputeDeltaFingerprint(deltaFiles, localFiles);
+				await UploadDeltaZipAsync(httpClient, project, deltaFiles, deltaFingerprint, compareResult?.SyncManifestId, version, uploadChunkSizeBytes, status, (percent, text) =>
 				{
 					lock (renderLock)
 					{
@@ -786,34 +787,44 @@ static Dictionary<string, string> GetLocalFileHashes(string basePath, List<strin
 	return hashes.ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
 }
 
-static async Task UploadDeltaZipAsync(HttpClient client, ProjectConfig project, List<string> deltaFiles, string? syncManifestId, string version, int uploadChunkSizeBytes, Action<string> status, Action<int, string> uploadProgress, Func<Task> beforeComplete)
+static async Task UploadDeltaZipAsync(HttpClient client, ProjectConfig project, List<string> deltaFiles, string deltaFingerprint, string? syncManifestId, string version, int uploadChunkSizeBytes, Action<string> status, Action<int, string> uploadProgress, Func<Task> beforeComplete)
 {
-	var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
-	var zipPath = tempDir + ".zip";
+	var zipPath = Path.Combine(Path.GetTempPath(), $"fastcicd_{Guid.NewGuid():N}.zip");
 	var preserveUploadArtifact = false;
 
 	try
 	{
-		// 1. Update UI to show we are currently Zipping
-		status("[yellow]Zipping delta files locally...[/]");
-		Directory.CreateDirectory(tempDir);
-
-		foreach (var file in deltaFiles)
+		var reusable = await TryFindResumableZipAsync(client, project, version, uploadChunkSizeBytes, deltaFingerprint, status);
+		if (reusable != null)
 		{
-			var sourceFile = Path.Combine(project.LocalSourcePath, file);
-			var destFile = Path.Combine(tempDir, file);
-			Directory.CreateDirectory(Path.GetDirectoryName(destFile)!);
-			File.Copy(sourceFile, destFile);
+			zipPath = reusable.ZipPath;
+			status("[cyan]Reusing preserved upload ZIP (skipping re-zip)...[/]");
 		}
-
-		ZipFile.CreateFromDirectory(tempDir, zipPath);
+		else
+		{
+			// Stream delta files straight into the ZIP to avoid duplicating gigabytes in a temp folder.
+			status($"[yellow]Packaging {deltaFiles.Count} delta files directly into ZIP...[/]");
+			using var zipStream = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024);
+			using var archive = new ZipArchive(zipStream, ZipArchiveMode.Create, leaveOpen: false);
+			var processed = 0;
+			foreach (var file in deltaFiles)
+			{
+				var sourceFile = Path.Combine(project.LocalSourcePath, file);
+				var entryName = file.Replace('\\', '/');
+				var level = GetEntryCompressionLevel(sourceFile);
+				archive.CreateEntryFromFile(sourceFile, entryName, level);
+				processed++;
+				if (processed % 500 == 0 || processed == deltaFiles.Count)
+					status($"[yellow]Packaging ZIP: {processed}/{deltaFiles.Count} files...[/]");
+			}
+		}
 
 		// 2. Update UI to show we are switching to Upload mode
 		status("[blue]Starting upload process...[/]");
 
 		try
 		{
-			await UploadResumableAsync(client, project, syncManifestId, version, zipPath, uploadChunkSizeBytes, status, uploadProgress, beforeComplete);
+			await UploadResumableAsync(client, project, syncManifestId, version, zipPath, deltaFingerprint, uploadChunkSizeBytes, status, uploadProgress, beforeComplete);
 		}
 		catch
 		{
@@ -825,31 +836,93 @@ static async Task UploadDeltaZipAsync(HttpClient client, ProjectConfig project, 
 	{
 		if (preserveUploadArtifact)
 		{
-			status("[yellow]Upload paused. The local upload artifact is preserved for a future resume.[/]");
+			status("[yellow]Upload paused. The local upload ZIP is preserved for instant resume.[/]");
 		}
-		else if (Directory.Exists(tempDir))
+		else if (File.Exists(zipPath))
 		{
-			try
-			{
-				// Remove ReadOnly attributes so Directory.Delete doesn't crash and mask real upload errors
-				var di = new DirectoryInfo(tempDir);
-				foreach (var info in di.GetFileSystemInfos("*", SearchOption.AllDirectories))
-				{
-					info.Attributes &= ~FileAttributes.ReadOnly;
-				}
-				Directory.Delete(tempDir, true);
-			}
-			catch
-			{
-				// We silently ignore cleanup errors so the REAL upload error is thrown to the UI
-			}
-		}
-
-		if (!preserveUploadArtifact && File.Exists(zipPath))
-		{
-			File.Delete(zipPath);
+			try { File.Delete(zipPath); } catch { }
 		}
 	}
+}
+
+static CompressionLevel GetEntryCompressionLevel(string filePath)
+{
+	var ext = Path.GetExtension(filePath);
+	return ext.ToLowerInvariant() switch
+	{
+		".zst" or ".zip" or ".gz" or ".br" or ".7z" or ".xz" or
+		".jpg" or ".jpeg" or ".png" or ".webp" or ".gif" or
+		".mp4" or ".mkv" or ".ogg" or ".mp3" or ".bik" => CompressionLevel.NoCompression,
+		_ => CompressionLevel.Optimal
+	};
+}
+
+static string ComputeDeltaFingerprint(List<string> deltaFiles, Dictionary<string, string> localFiles)
+{
+	using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+	foreach (var file in deltaFiles.OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+	{
+		var hash = localFiles.TryGetValue(file, out var h) ? h : "";
+		var line = $"{file.Replace('\\', '/')}:{hash}\n";
+		sha256.AppendData(System.Text.Encoding.UTF8.GetBytes(line));
+	}
+	return Convert.ToHexStringLower(sha256.GetHashAndReset());
+}
+
+static async Task<PendingUploadManifest?> TryFindResumableZipAsync(HttpClient client, ProjectConfig project, string version, int chunkSize, string deltaFingerprint, Action<string> status)
+{
+	var directory = Path.Combine(Path.GetTempPath(), "FastCICD-ClientUploadSessions");
+	if (!Directory.Exists(directory))
+		return null;
+
+	foreach (var manifestPath in Directory.EnumerateFiles(directory, "*.json"))
+	{
+		var manifest = await LoadPendingUploadManifestAsync(manifestPath);
+		if (manifest == null)
+			continue;
+
+		if (!string.Equals(manifest.ProjectName, project.Name, StringComparison.Ordinal) ||
+			!string.Equals(manifest.Version, version, StringComparison.Ordinal) ||
+			manifest.EnableBackup != project.EnableRollback ||
+			manifest.MirrorServerToLocal != project.MirrorServerToLocal ||
+			(manifest.ChunkSize > 0 && manifest.ChunkSize != chunkSize) ||
+			!string.Equals(manifest.DeltaFingerprint, deltaFingerprint, StringComparison.OrdinalIgnoreCase))
+		{
+			continue;
+		}
+
+		if (string.IsNullOrWhiteSpace(manifest.ZipPath) || !File.Exists(manifest.ZipPath))
+		{
+			await DeletePendingUploadManifestAsync(manifestPath);
+			continue;
+		}
+
+		try
+		{
+			using var res = await client.GetAsync($"api/upload/sessions/{manifest.UploadId}");
+			if (res.StatusCode == System.Net.HttpStatusCode.NotFound)
+			{
+				try { File.Delete(manifest.ZipPath); } catch { }
+				await DeletePendingUploadManifestAsync(manifestPath);
+				continue;
+			}
+			if (!res.IsSuccessStatusCode)
+				continue;
+
+			var existingStatus = await res.Content.ReadFromJsonAsync<UploadSessionStatusResponse>();
+			if (existingStatus != null && existingStatus.TotalBytes == new FileInfo(manifest.ZipPath).Length)
+			{
+				status($"[cyan]Found active upload session:[/] [yellow]{existingStatus.UploadedChunks.Length}/{existingStatus.TotalChunks} chunks already uploaded.[/]");
+				return manifest;
+			}
+		}
+		catch
+		{
+			// Network hiccup during lookup; fall back to normal behavior.
+		}
+	}
+
+	return null;
 }
 
 static async Task ExecuteRemoteCommandsAsync(HttpClient client, string projectName, List<string> commands, Action<string>? status = null)
@@ -994,7 +1067,7 @@ static async Task ManualExecuteLocalCommandsAsync(List<LocalCommandConfig> comma
 	}
 }
 
-static async Task UploadResumableAsync(HttpClient client, ProjectConfig project, string? syncManifestId, string version, string zipPath, int chunkSize, Action<string> uploadStatus, Action<int, string> uploadProgress, Func<Task> beforeComplete)
+static async Task UploadResumableAsync(HttpClient client, ProjectConfig project, string? syncManifestId, string version, string zipPath, string deltaFingerprint, int chunkSize, Action<string> uploadStatus, Action<int, string> uploadProgress, Func<Task> beforeComplete)
 {
 	var totalBytes = new FileInfo(zipPath).Length;
 	var fileHash = await ComputeFileHashAsync(zipPath);
@@ -1038,7 +1111,9 @@ static async Task UploadResumableAsync(HttpClient client, ProjectConfig project,
 			Version = version,
 			EnableBackup = project.EnableRollback,
 			MirrorServerToLocal = project.MirrorServerToLocal,
+			ChunkSize = chunkSize,
 			FileHash = fileHash,
+			DeltaFingerprint = deltaFingerprint,
 			ZipPath = zipPath
 		};
 		await SavePendingUploadManifestAsync(manifestPath, manifest);
