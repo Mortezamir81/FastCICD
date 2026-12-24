@@ -35,41 +35,48 @@ if (string.IsNullOrWhiteSpace(endpoint) || string.IsNullOrWhiteSpace(apiKey) || 
 	return;
 }
 
-var handler = new HmacDelegatingHandler(() => config["DeployerSettings:SecurityKey"] ?? "", new HttpClientHandler());
-using var httpClient = new HttpClient(handler) { BaseAddress = new Uri(endpoint) };
-httpClient.Timeout = TimeSpan.FromMinutes(60);
+Func<string> secretKeyProvider = () => config["DeployerSettings:SecurityKey"] ?? "";
+var httpClient = DeployerHttpClient.Create(secretKeyProvider, new Uri(endpoint));
 
-while (true)
+try
 {
-	// Pick up appsettings changes without restarting the client.
-	settings = config.GetSection("DeployerSettings");
-	endpoint = settings["ServerEndpoint"] ?? endpoint;
-	projects = settings.GetSection("Projects").Get<List<ProjectConfig>>() ?? [];
-	uploadChunkSizeBytes = GetUploadChunkSizeBytes(settings);
-	if (Uri.TryCreate(endpoint, UriKind.Absolute, out var refreshedEndpoint))
-		httpClient.BaseAddress = refreshedEndpoint;
-
-	if (projects.Count == 0)
+	while (true)
 	{
-		AnsiConsole.MarkupLine("[bold white on red] ❌ No deployer projects are configured. [/] ");
-		await Task.Delay(1500);
-		continue;
+		// Pick up appsettings changes without restarting the client.
+		settings = config.GetSection("DeployerSettings");
+		endpoint = settings["ServerEndpoint"] ?? endpoint;
+		projects = settings.GetSection("Projects").Get<List<ProjectConfig>>() ?? [];
+		uploadChunkSizeBytes = GetUploadChunkSizeBytes(settings);
+		if (Uri.TryCreate(endpoint, UriKind.Absolute, out var refreshedEndpoint))
+			httpClient = DeployerHttpClient.RefreshEndpoint(
+				httpClient,
+				refreshedEndpoint,
+				uri => DeployerHttpClient.Create(secretKeyProvider, uri));
+
+		if (projects.Count == 0)
+		{
+			AnsiConsole.MarkupLine("[bold white on red] ❌ No deployer projects are configured. [/] ");
+			await Task.Delay(1500);
+			continue;
+		}
+
+		// UI Setup: Welcome and Project Selection
+		AnsiConsole.Clear();
+		AnsiConsole.Write(new FigletText("Auto Deployer").Centered().Color(Color.Cyan1));
+
+		var project = SelectProject(projects);
+		if (project == null)
+		{
+			AnsiConsole.MarkupLine("[yellow]Exiting Auto Deployer. Goodbye![/]");
+			break;
+		}
+
+		await HandleProjectMenuAsync(httpClient, project, uploadChunkSizeBytes);
 	}
-
-	// UI Setup: Welcome and Project Selection
-	AnsiConsole.Clear();
-	AnsiConsole.Write(new FigletText("Auto Deployer").Centered().Color(Color.Cyan1));
-
-	var project = SelectProject(projects);
-	if (project == null)
-	{
-		AnsiConsole.MarkupLine("[yellow]Exiting Auto Deployer. Goodbye![/]");
-		break;
-	}
-
-	await HandleProjectMenuAsync(httpClient, project, uploadChunkSizeBytes);
-
-
+}
+finally
+{
+	httpClient.Dispose();
 }
 
 // --- Helper Methods ---
